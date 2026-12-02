@@ -1,28 +1,26 @@
 /* ============================================================
-   DeAds shell — 梦影资源社 (myzys.cc)
-   这个站是 WordPress 传统站点（服务端渲染），没有 SPA 门户页、没有 Service Worker，
-   所以不需要任何广告规则，只保留必要能力：
-     1. navigator.standalone 伪装（部分站点会据此决定是否跳"下载 App"）
-     2. 跨域导航拦截（window.open / a.click / location）
-     3. 跑错域名立刻弹回（回旋镖）
-     4. 三连点调试面板
+   DeAds shell v3 — 梦影资源社 (myzys.cc)
+   顶部安全区已经交给原生层处理：WKWebView 整块下移到状态栏下方，
+   状态栏那一条由原生视图填色，所以右上角搜索按钮不可能再压住电量图标。
+   本脚本只保留：
+     1. navigator.standalone 伪装
+     2. 跨域跳转拦截（window.open / a.click / a[href] / location）
+     3. 回旋镖：跑偏了立刻弹回主站
+     4. 状态栏配色上报（原生据此决定顶部色块和状态栏黑/白字）
+     5. 三连点诊断面板
    ============================================================ */
 (function () {
   'use strict';
-  if (window.__deadsInstalled) return;
+  if (window.__deadsInstalled) { return; }
   window.__deadsInstalled = 1;
 
   var __ring = [];
+  function post(s) { try { window.webkit.messageHandlers.deadsLog.postMessage(s); } catch (e) {} }
   function log() {
     var s = [].slice.call(arguments).join(' ');
-    try { __ring.push(s); if (__ring.length > 40) __ring.shift(); } catch (e) {}
-    try { window.webkit.messageHandlers.deadsLog.postMessage(s); } catch (e) {}
+    try { __ring.push(s); if (__ring.length > 40) { __ring.shift(); } } catch (e) {}
+    post(s);
   }
-
-  /* --- 1. standalone 伪装 --- */
-  try {
-    Object.defineProperty(window.navigator, 'standalone', { get: function () { return true; }, configurable: true });
-  } catch (e) {}
 
   function cfg() { return window.__deadsConfig || {}; }
   function homeURL() {
@@ -38,12 +36,17 @@
     try {
       var h = new URL(String(u), location.href).host;
       var list = allowedHosts();
-      for (var i = 0; i < list.length; i++) { if (h === list[i]) return true; }
+      for (var i = 0; i < list.length; i++) { if (h === list[i]) { return true; } }
       return false;
     } catch (e) { return true; }
   }
 
-  /* --- 2. 回旋镖：被带去别的域名立刻弹回 --- */
+  /* --- 1. standalone 伪装 --- */
+  try {
+    Object.defineProperty(window.navigator, 'standalone', { get: function () { return true; }, configurable: true });
+  } catch (e) {}
+
+  /* --- 2. 回旋镖 --- */
   try {
     var cur = location.host;
     if (cur && !sameHost(location.href) && !/(^|\.)itguru\.tw$/.test(cur) && !/(^|\.)jsdelivr\.net$/.test(cur)) {
@@ -82,12 +85,12 @@
   try {
     document.addEventListener('click', function (ev) {
       var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-      if (!a) return;
+      if (!a) { return; }
       var href = a.getAttribute('href') || '';
-      if (!href || href.charAt(0) === '#' || a.target === '_self') return;
+      if (!href || href.charAt(0) === '#' || a.target === '_self') { return; }
       try {
         var abs = new URL(href, location.href);
-        if (abs.protocol.indexOf('http') !== 0) return;
+        if (abs.protocol.indexOf('http') !== 0) { return; }
         if (!sameHost(abs.href)) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -100,28 +103,107 @@
   try {
     var lp = Object.getPrototypeOf(window.location);
     var ra = lp.assign, rr = lp.replace;
-    lp.assign = function (u) {
-      if (!sameHost(u)) { log('BLOCK location.assign'); return; }
-      return ra.call(this, u);
-    };
-    lp.replace = function (u) {
-      if (!sameHost(u)) { log('BLOCK location.replace'); return; }
-      return rr.call(this, u);
-    };
+    lp.assign = function (u) { if (!sameHost(u)) { log('BLOCK location.assign'); return; } return ra.call(this, u); };
+    lp.replace = function (u) { if (!sameHost(u)) { log('BLOCK location.replace'); return; } return rr.call(this, u); };
   } catch (e) {}
 
-  /* --- 4. 调试面板（三连点） --- */
-  window.__deadsReport = function () {
-    var out = ['viewport ' + innerWidth + 'x' + innerHeight + '  url=' + location.href.slice(0, 160)];
+  /* --- 4. 状态栏配色上报 --- */
+  function parseColor(str) {
+    var m = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s\/]+([\d.]+%?))?\s*\)/i.exec(str || '');
+    if (!m) { return null; }
+    var a = 1;
+    if (m[4] !== undefined) {
+      a = m[4].charAt(m[4].length - 1) === '%' ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+    }
+    if (!isFinite(a)) { a = 1; }
+    return { r: +m[1], g: +m[2], b: +m[3], a: Math.max(0, Math.min(1, a)) };
+  }
+  function h2(n) { n = Math.max(0, Math.min(255, Math.round(n))); var s = n.toString(16); return s.length < 2 ? '0' + s : s; }
+
+  window.__deadsReportBar = function () {
     try {
-      out.push('cfg=' + JSON.stringify(cfg()).slice(0, 150));
-      out.push('ua=' + (navigator.userAgent || '').slice(0, 60));
+      var body = document.body;
+      if (!body) { return; }
+      var hdr = document.querySelector('header.header') || document.querySelector('header') || document.querySelector('.navbar');
+      var bbc = parseColor(getComputedStyle(body).backgroundColor) || { r: 255, g: 255, b: 255, a: 1 };
+      var bg = hdr ? parseColor(getComputedStyle(hdr).backgroundColor) : null;
+      var c;
+      if (bg && bg.a > 0.01) {
+        c = {
+          r: bg.r * bg.a + bbc.r * (1 - bg.a),
+          g: bg.g * bg.a + bbc.g * (1 - bg.a),
+          b: bg.b * bg.a + bbc.b * (1 - bg.a)
+        };
+      } else {
+        c = { r: bbc.r, g: bbc.g, b: bbc.b };
+      }
+      var lum = (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
+      var hex = '#' + h2(c.r) + h2(c.g) + h2(c.b);
+      var mode = lum < 0.55 ? 'dark' : 'light';
+      if (hex === window.__deadsBarHex) { return; }
+      window.__deadsBarHex = hex;
+      post('BAR ' + hex + ' ' + mode);
+      log('bar ' + hex + ' ' + mode + ' lum=' + lum.toFixed(2));
+    } catch (e) {}
+  };
+
+  function bootBar() {
+    window.__deadsReportBar();
+    setTimeout(window.__deadsReportBar, 260);
+    setTimeout(window.__deadsReportBar, 1200);
+    setTimeout(window.__deadsReportBar, 3200);
+    try {
+      var mo = new MutationObserver(function () { window.__deadsReportBar(); });
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+      if (document.body) { mo.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] }); }
+    } catch (e) {}
+  }
+
+  try {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', bootBar);
+    } else {
+      bootBar();
+    }
+    window.addEventListener('load', bootBar);
+    window.addEventListener('pageshow', function () { setTimeout(window.__deadsReportBar, 120); });
+    window.addEventListener('orientationchange', function () { setTimeout(window.__deadsReportBar, 420); });
+  } catch (e) { log('bar boot error ' + e); }
+
+  /* --- 5. 三连点诊断 --- */
+  window.__deadsReport = function () {
+    var out = ['viewport ' + innerWidth + 'x' + innerHeight + '  dpr=' + (window.devicePixelRatio || 1)];
+    try {
+      var probe = document.createElement('div');
+      probe.style.cssText = 'position:fixed;left:0;top:0;width:0;height:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none;';
+      (document.body || document.documentElement).appendChild(probe);
+      var envTop = Math.round(probe.getBoundingClientRect().height);
+      probe.parentNode.removeChild(probe);
+      out.push('url=' + location.href.slice(0, 150));
+      out.push('env(safe-area-inset-top)=' + envTop + '  (原生已让位，这里应该是 0)');
+      out.push('bar=' + (window.__deadsBarHex || '?') + '  cfg=' + JSON.stringify(cfg()).slice(0, 120));
+      var hdr = document.querySelector('header.header');
+      if (hdr) {
+        var r = hdr.getBoundingClientRect();
+        var cs = getComputedStyle(hdr);
+        out.push('header rect=top:' + r.top.toFixed(1) + ' h:' + r.height.toFixed(1) + ' pos=' + cs.position + ' padTop=' + cs.paddingTop);
+        var sbtn = document.querySelector('.main-search-btn');
+        if (sbtn) {
+          var sr = sbtn.getBoundingClientRect();
+          out.push('search-btn rect=top:' + sr.top.toFixed(1) + ' right-in:' + (innerWidth - sr.right).toFixed(1) + ' size:' + sr.width.toFixed(0) + 'x' + sr.height.toFixed(0));
+        }
+      } else {
+        out.push('header NOT FOUND');
+      }
+      out.push('ua=' + (navigator.userAgent || '').slice(0, 56));
       out.push('title=' + (document.title || '').slice(0, 40));
-      out.push('scripts=' + document.scripts.length + '  imgs=' + document.images.length);
-      out.push('logs=' + __ring.slice(-14).join(' / '));
+      out.push('logs=' + __ring.slice(-10).join(' / '));
     } catch (e) { out.push('diag error: ' + e); }
     return out.join('\n');
   };
 
-  log('deads injected (myzys)');
+  /* 首次进入立即报一次底色，别让顶部色块闪 */
+  try { window.__deadsReportBar(); } catch (e) {}
+
+  log('deads injected (myzys v3)');
 })();
