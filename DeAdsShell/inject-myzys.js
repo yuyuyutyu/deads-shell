@@ -1,12 +1,12 @@
 /* ============================================================
-   DeAds shell v3 — 梦影资源社 (myzys.cc)
-   顶部安全区已经交给原生层处理：WKWebView 整块下移到状态栏下方，
-   状态栏那一条由原生视图填色，所以右上角搜索按钮不可能再压住电量图标。
-   本脚本只保留：
+   DeAds shell v4 (generic) — 任意站点通用注入
+   顶部安全区由原生层让位（WKWebView 退到状态栏下方），所以网页里
+   env(safe-area-inset-top) 恒为 0，右上角按钮不可能压到电量。
+   本脚本负责：
      1. navigator.standalone 伪装
      2. 跨域跳转拦截（window.open / a.click / a[href] / location）
-     3. 回旋镖：跑偏了立刻弹回主站
-     4. 状态栏配色上报（原生据此决定顶部色块和状态栏黑/白字）
+     3. 回旋镖：跑偏立刻弹回主站（主站来自 window.__deadsTarget 或 location.origin）
+     4. 状态栏配色上报（原生据此给顶部色块上色、切状态栏黑白字）
      5. 三连点诊断面板
    ============================================================ */
 (function () {
@@ -25,7 +25,9 @@
   function cfg() { return window.__deadsConfig || {}; }
   function homeURL() {
     var t = cfg().targets;
-    return (t && t.length) ? t[0] : 'https://myzys.cc/';
+    if (t && t.length) { return t[0]; }
+    if (window.__deadsTarget) { return window.__deadsTarget; }
+    return location.origin + '/';
   }
   function allowedHosts() {
     var t = cfg().targets || [homeURL()], out = [];
@@ -49,7 +51,7 @@
   /* --- 2. 回旋镖 --- */
   try {
     var cur = location.host;
-    if (cur && !sameHost(location.href) && !/(^|\.)itguru\.tw$/.test(cur) && !/(^|\.)jsdelivr\.net$/.test(cur)) {
+    if (cur && !sameHost(location.href)) {
       log('boomerang from ' + cur);
       location.replace(homeURL());
     }
@@ -124,7 +126,8 @@
     try {
       var body = document.body;
       if (!body) { return; }
-      var hdr = document.querySelector('header.header') || document.querySelector('header') || document.querySelector('.navbar');
+      var hdr = document.querySelector('header.header') || document.querySelector('header') ||
+                document.querySelector('.navbar') || document.querySelector('nav');
       var bbc = parseColor(getComputedStyle(body).backgroundColor) || { r: 255, g: 255, b: 255, a: 1 };
       var bg = hdr ? parseColor(getComputedStyle(hdr).backgroundColor) : null;
       var c;
@@ -181,13 +184,13 @@
       probe.parentNode.removeChild(probe);
       out.push('url=' + location.href.slice(0, 150));
       out.push('env(safe-area-inset-top)=' + envTop + '  (原生已让位，这里应该是 0)');
-      out.push('bar=' + (window.__deadsBarHex || '?') + '  cfg=' + JSON.stringify(cfg()).slice(0, 120));
-      var hdr = document.querySelector('header.header');
+      out.push('bar=' + (window.__deadsBarHex || '?') + '  target=' + homeURL());
+      var hdr = document.querySelector('header.header') || document.querySelector('header');
       if (hdr) {
         var r = hdr.getBoundingClientRect();
         var cs = getComputedStyle(hdr);
         out.push('header rect=top:' + r.top.toFixed(1) + ' h:' + r.height.toFixed(1) + ' pos=' + cs.position + ' padTop=' + cs.paddingTop);
-        var sbtn = document.querySelector('.main-search-btn');
+        var sbtn = document.querySelector('.main-search-btn, [class*=search]');
         if (sbtn) {
           var sr = sbtn.getBoundingClientRect();
           out.push('search-btn rect=top:' + sr.top.toFixed(1) + ' right-in:' + (innerWidth - sr.right).toFixed(1) + ' size:' + sr.width.toFixed(0) + 'x' + sr.height.toFixed(0));
@@ -202,8 +205,6 @@
     return out.join('\n');
   };
 
-  /* 首次进入立即报一次底色，别让顶部色块闪 */
   try { window.__deadsReportBar(); } catch (e) {}
-
-  log('deads injected (myzys v3)');
+  log('deads injected (generic v4)');
 })();

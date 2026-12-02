@@ -1,19 +1,46 @@
-// DeAds shell v3 — Objective-C, cross-compiled without Xcode
-// 关键改动：网页容器整体让出顶部安全区，状态栏那块用原生色块填充。
-// 这样站点的顶栏（含右上角搜索按钮）永远落在状态栏下方，不会和电量图标打架。
+// DeAds shell v4 (generic) — Objective-C, cross-compiled without Xcode
+//
+// v4 相对 v3 的唯一变化：目标地址不再写死在二进制里。
+//   Payload/DeAds.app/target.txt  第一行 = 主站地址（构建期由 Web2IPA.py 写入）
+//   Payload/DeAds.app/config.txt  可选，第一行 = 远端地址表 URL；没有就跳过拉配置
+// 这样同一个 arm64 壳可以包任意站点，本地只要换资源就能出 IPA，不用重编译。
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <Foundation/Foundation.h>
 
-static NSString *const kDefaultTarget = @"https://myzys.cc/";
-static NSString *const kConfigURL = @"https://cdn.jsdelivr.net/gh/yuyuyutyu/deads-shell@main/deads-myzys.json";
+static NSString *const kFallbackTarget = @"https://example.com/";
 static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+
+static NSString *ReadBundleText(NSString *name) {
+    NSString *p = [[NSBundle mainBundle] pathForResource:name ofType:@"txt"];
+    if (!p) { return nil; }
+    NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:NULL];
+    if (!s) { return nil; }
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return s.length ? s : nil;
+}
+
+static NSString *JSStringLiteral(NSString *s) {
+    NSMutableString *o = [NSMutableString stringWithString:@"\""];
+    NSUInteger n = s.length;
+    for (NSUInteger i = 0; i < n; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '"' || c == '\\') { [o appendFormat:@"\\%C", c]; }
+        else if (c == '\n') { [o appendString:@"\\n"]; }
+        else if (c == '\r') { [o appendString:@"\\r"]; }
+        else { [o appendFormat:@"%C", c]; }
+    }
+    [o appendString:@"\""];
+    return o;
+}
 
 @interface ShellVC : UIViewController <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
 @property (nonatomic, strong) WKWebView *web;
 @property (nonatomic, strong) UIView *topBar;
 @property (nonatomic, strong) UITextView *debugView;
 @property (nonatomic, copy) NSArray *targets;
+@property (nonatomic, copy) NSString *defaultTarget;
+@property (nonatomic, copy) NSString *configURL;
 @property (nonatomic) NSInteger targetIndex;
 @property (nonatomic) BOOL autoRetried;
 @property (nonatomic) BOOL darkBar;
@@ -41,15 +68,24 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
     self.topBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
     self.topBar.backgroundColor = [UIColor whiteColor];
     [self.view addSubview:self.topBar];
-    self.targets = @[ kDefaultTarget ];
+
+    NSString *t = ReadBundleText(@"target");
+    if (t.length == 0) { t = kFallbackTarget; }
+    self.defaultTarget = t;
+    self.targets = @[ t ];
     self.targetIndex = 0;
-    self.configPrefix = @"window.__deadsConfig = {};\n";
-    [self fetchConfig];
+    self.configURL = ReadBundleText(@"config");
+    self.configPrefix = [NSString stringWithFormat:@"window.__deadsTarget = %@;\nwindow.__deadsConfig = {};\n", JSStringLiteral(t)];
+
+    if (self.configURL.length) {
+        [self fetchConfig];
+    } else {
+        [self setupWebView];
+    }
 }
 
 #pragma mark - 安全区
 
-// 顶部安全区：网页下移，原生色块补上状态栏那一条
 - (void)layoutChrome {
     if (!self.web) { return; }
     UIEdgeInsets sa = UIEdgeInsetsMake(0, 0, 0, 0);
@@ -82,10 +118,10 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
     }];
 }
 
-#pragma mark - 远端配置
+#pragma mark - 远端配置（可选）
 
 - (void)fetchConfig {
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kConfigURL]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:self.configURL]];
     req.timeoutInterval = 4;
     req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     __weak typeof(self) weakSelf = self;
@@ -110,14 +146,17 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
             if ([u isKindOfClass:[NSString class]] && ((NSString *)u).length > 8) { [t addObject:u]; }
         }
     }
-    if (t.count == 0) { [t addObject:kDefaultTarget]; }
+    if (t.count == 0) { [t addObject:self.defaultTarget]; }
     self.targets = t;
     self.targetIndex = 0;
 
-    NSData *json = cfg ? [NSJSONSerialization dataWithJSONObject:cfg options:0 error:NULL] : nil;
+    NSMutableDictionary *merged = cfg ? [cfg mutableCopy] : [NSMutableDictionary dictionary];
+    if (!merged[@"targets"]) { merged[@"targets"] = t; }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:merged options:0 error:NULL];
     NSString *jsonStr = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : nil;
     if (jsonStr.length == 0) { jsonStr = @"{}"; }
-    self.configPrefix = [NSString stringWithFormat:@"window.__deadsConfig = %@;\n", jsonStr];
+    self.configPrefix = [NSString stringWithFormat:@"window.__deadsTarget = %@;\nwindow.__deadsConfig = %@;\n",
+                         JSStringLiteral(self.defaultTarget), jsonStr];
     [self setupWebView];
 }
 
@@ -167,7 +206,7 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
     NSString *rules = rulesPath ? [NSString stringWithContentsOfFile:rulesPath encoding:NSUTF8StringEncoding error:NULL] : nil;
 
     __weak typeof(self) weakSelf = self;
-    if (rules.length) {
+    if (rules.length > 16) {
         [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"deads"
                                                           encodedContentRuleList:rules
                                                                 completionHandler:^(WKContentRuleList *list, NSError *err) {
@@ -182,7 +221,7 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
 }
 
 - (NSString *)hostOfTargets {
-    NSString *base = self.targets.count ? self.targets[0] : kDefaultTarget;
+    NSString *base = self.targets.count ? self.targets[0] : self.defaultTarget;
     return [NSURL URLWithString:base].host.lowercaseString ?: @"";
 }
 
@@ -192,8 +231,10 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
     if (appHost.length == 0) { return YES; }
     if ([host isEqualToString:appHost]) { return YES; }
     if ([host hasSuffix:[@"." stringByAppendingString:appHost]]) { return YES; }
-    if ([host hasSuffix:@"itguru.tw"]) { return YES; }
-    if ([host hasSuffix:@"jsdelivr.net"]) { return YES; }
+    for (NSString *u in self.targets) {
+        NSString *h = [NSURL URLWithString:u].host.lowercaseString;
+        if (h.length && ([host isEqualToString:h] || [host hasSuffix:[@"." stringByAppendingString:h]])) { return YES; }
+    }
     return NO;
 }
 
