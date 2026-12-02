@@ -38,7 +38,7 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor whiteColor];
-    self.topBar = [[UIView alloc] initWithFrame:CGRectZero];
+    self.topBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
     self.topBar.backgroundColor = [UIColor whiteColor];
     [self.view addSubview:self.topBar];
     self.targets = @[ kDefaultTarget ];
@@ -52,7 +52,7 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
 // 顶部安全区：网页下移，原生色块补上状态栏那一条
 - (void)layoutChrome {
     if (!self.web) { return; }
-    UIEdgeInsets sa = UIEdgeInsetsZero;
+    UIEdgeInsets sa = UIEdgeInsetsMake(0, 0, 0, 0);
     if (@available(iOS 11.0, *)) { sa = self.view.safeAreaInsets; }
     CGFloat top = MAX(0.0, sa.top);
     CGRect bounds = self.view.bounds;
@@ -240,7 +240,7 @@ static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac 
     [self.web evaluateJavaScript:@"window.__deadsReport ? window.__deadsReport() : 'no report fn'"
                completionHandler:^(id result, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            UIEdgeInsets sa = UIEdgeInsetsZero;
+            UIEdgeInsets sa = UIEdgeInsetsMake(0, 0, 0, 0);
             if (@available(iOS 11.0, *)) { sa = weakSelf.view.safeAreaInsets; }
             NSString *head = [NSString stringWithFormat:@"native safeArea top=%.1f bottom=%.1f  webFrame=%@\n",
                               sa.top, sa.bottom, NSStringFromCGRect(weakSelf.web.frame)];
