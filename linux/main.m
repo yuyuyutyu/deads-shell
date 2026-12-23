@@ -46,7 +46,7 @@ static NSString *JSStringLiteral(NSString *s) {
     return o;
 }
 
-@interface ShellVC : UIViewController <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
+@interface ShellVC : UIViewController <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) WKWebView *web;
 @property (nonatomic, strong) UIView *topBar;
 @property (nonatomic, strong) UITextView *debugView;
@@ -58,6 +58,9 @@ static NSString *JSStringLiteral(NSString *s) {
 @property (nonatomic) BOOL darkBar;
 @property (nonatomic) BOOL webCrashed;
 @property (nonatomic, copy) NSString *configPrefix;
+@property (nonatomic) BOOL edgeCanGoBack;
+@property (nonatomic, copy) NSString *edgeStartURL;
+@property (nonatomic, strong) UIScreenEdgePanGestureRecognizer *edgeBack;
 @end
 
 @implementation ShellVC
@@ -248,6 +251,15 @@ static NSString *JSStringLiteral(NSString *s) {
     triple.cancelsTouchesInView = NO;
     [self.web addGestureRecognizer:triple];
 
+    // iOS 对 history.pushState 产生的 SPA 条目不会触发 WKWebView 自带边缘返回手势，
+    // 这里自己补一条：左边缘右滑 = 返回上一页（原生历史优先，否则退到 JS history.back）。
+    UIScreenEdgePanGestureRecognizer *edge = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(onEdgeBack:)];
+    edge.edges = UIRectEdgeLeft;
+    edge.delegate = self;
+    edge.maximumNumberOfTouches = 1;
+    [self.web addGestureRecognizer:edge];
+    self.edgeBack = edge;
+
     NSString *rulesPath = [[NSBundle mainBundle] pathForResource:@"adblock" ofType:@"json"];
     NSString *rules = rulesPath ? [NSString stringWithContentsOfFile:rulesPath encoding:NSUTF8StringEncoding error:NULL] : nil;
 
@@ -342,6 +354,68 @@ static NSString *JSStringLiteral(NSString *s) {
             weakSelf.debugView = tv;
         });
     }];
+}
+
+#pragma mark - 右滑返回
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;   // 与 WebView 内部 pan / 内置返回手势共存
+}
+
+- (void)jsGoBack {
+    __weak typeof(self) weakSelf = self;
+    [self.web evaluateJavaScript:@"(function(){"
+        "try{if(window.__deadsGoBack){return window.__deadsGoBack();}"
+        "if(history.length>1){history.back();return 'history';}"
+        "}catch(e){}return 'none';})()"
+                   completionHandler:^(id result, NSError *error) {
+        NSLog(@"[deads] edge back js -> %@ %@", result, error);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self2 = weakSelf;
+            if (!self2) { return; }
+            [self2.web evaluateJavaScript:@"window.__deadsReportBar && window.__deadsReportBar();" completionHandler:nil];
+        });
+    }];
+}
+
+- (void)goBackOnce {
+    if (self.web.canGoBack) {
+        NSLog(@"[deads] edge back native");
+        [self.web goBack];
+        return;
+    }
+    [self jsGoBack];
+}
+
+- (void)onEdgeBack:(UIScreenEdgePanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.edgeCanGoBack = self.web.canGoBack;
+        self.edgeStartURL = self.web.URL.absoluteString ?: @"";
+        return;
+    }
+    if (g.state != UIGestureRecognizerStateEnded) { return; }
+    CGPoint t = [g translationInView:self.web];
+    CGPoint v = [g velocityInView:self.web];
+    if (t.x < 60 && v.x < 400) { return; }   // 滑得不够远，忽略
+    if (t.x < -20) { return; }
+
+    if (!self.edgeCanGoBack) {
+        // SPA 条目：WKWebView 没有历史，交给页面 history.back()
+        [self jsGoBack];
+        return;
+    }
+    // 有原生历史：内置手势应该已经处理；500ms 后核对，没动就自己来一次
+    NSString *start = self.edgeStartURL ?: @"";
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) { return; }
+        NSString *now = self2.web.URL.absoluteString ?: @"";
+        if ([now isEqualToString:start]) {
+            NSLog(@"[deads] edge back fallback (builtin gesture did nothing)");
+            [self2 goBackOnce];
+        }
+    });
 }
 
 #pragma mark - 加载
