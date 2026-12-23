@@ -34,10 +34,7 @@ static NSString *const kMediaJS =
 // 把 MSE 能力探测打成不支持：hls.js / dash.js 判定 isSupported()==false 才会回退到
 // Safari 原生 HLS（<video src="xxx.m3u8">）。直接删 MediaSource 会让部分播放器抛异常卡死，
 // 所以只改 isTypeSupported，保留对象本身。
-@"var __IOSMSE=!!window.ManagedMediaSource;"
-@"if(__IOSMSE){try{if(window.MediaSource&&MediaSource.isTypeSupported){MediaSource.isTypeSupported=function(){return false;};}}catch(e){}"
-@"try{if(window.ManagedMediaSource&&ManagedMediaSource.isTypeSupported){ManagedMediaSource.isTypeSupported=function(){return false;};}}catch(e){}}"
-@"try{if(window.WebKitMediaSource&&WebKitMediaSource.isTypeSupported){WebKitMediaSource.isTypeSupported=function(){return false;};}}catch(e){}"
+@"// MSE 能力探测交给主框架 inject.js 的两段式策略，这里不插手（否则 hls.js 不会去拉 playlist）"
 @"function inline(v){try{if(!v.hasAttribute('playsinline'))v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','');v.webkitEnterFullscreen=v.webkitEnterFullscreen||function(){};}catch(e){}}"
 @"function safePlay(v,muted){try{var p=v.play();if(p&&p.catch){p.catch(function(err){try{if(!v.muted){v.muted=true;var p2=v.play();if(p2&&p2.catch)p2.catch(function(){});}}catch(e){}});}}catch(e){}}"
 @"function fixOne(v){"
