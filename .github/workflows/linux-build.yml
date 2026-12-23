@@ -73,6 +73,7 @@ jobs:
             cp DeAdsShell/inject.js "$APP/inject.js"
           fi
           cp DeAdsShell/adblock.json "$APP/adblock.json"
+          if [ -f DeAdsShell/media.js ]; then cp DeAdsShell/media.js "$APP/media.js"; fi
           cp linux/icons/*.png "$APP/"
           printf 'APPL????' > "$APP/PkgInfo"
           cd build

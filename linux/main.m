@@ -23,44 +23,6 @@ static NSString *const kFallbackTarget = @"https://example.com/";
 static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
 
 // 全帧媒体修复：iframe 里的播放器同样生效
-static NSString *const kMediaJS =
-@"(function(){"
-@"if(window.__deadsMediaV5)return;window.__deadsMediaV5=1;"
-@"var HLS=[],FIXED=[];"
-@"function addHLS(u){try{u=String(u);if(/\\.m3u8(\\?|$)/i.test(u)&&HLS.indexOf(u)<0){HLS.push(u);if(HLS.length>12)HLS.shift();}}catch(e){}}"
-@"try{var of=window.fetch;if(of){window.fetch=function(i){try{addHLS(typeof i==='string'?i:(i&&i.url)||'');}catch(e){}return of.apply(this,arguments);};}}catch(e){}"
-@"try{var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{addHLS(u);}catch(e){}return oo.apply(this,arguments);};}catch(e){}"
-@"try{var OP=window.PerformanceObserver;if(OP){new OP(function(l){try{l.getEntries().forEach(function(e){addHLS(e.name);});}catch(e){}}).observe({entryTypes:['resource']});}}catch(e){}"
-// 把 MSE 能力探测打成不支持：hls.js / dash.js 判定 isSupported()==false 才会回退到
-// Safari 原生 HLS（<video src="xxx.m3u8">）。直接删 MediaSource 会让部分播放器抛异常卡死，
-// 所以只改 isTypeSupported，保留对象本身。
-@"// MSE 能力探测交给主框架 inject.js 的两段式策略，这里不插手（否则 hls.js 不会去拉 playlist）"
-@"function inline(v){try{if(!v.hasAttribute('playsinline'))v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','');v.webkitEnterFullscreen=v.webkitEnterFullscreen||function(){};}catch(e){}}"
-@"function safePlay(v,muted){try{var p=v.play();if(p&&p.catch){p.catch(function(err){try{if(!v.muted){v.muted=true;var p2=v.play();if(p2&&p2.catch)p2.catch(function(){});}}catch(e){}});}}catch(e){}}"
-@"function fixOne(v){"
-@"  inline(v);"
-@"  if(v.__deadsFixed)return;"
-@"  var src=v.currentSrc||v.getAttribute('src')||'';"
-@"  var stuck=(v.readyState<2)&&(v.networkState===2||v.networkState===1);"
-@"  var isBlob=/^blob:/i.test(src);"
-@"  if(isBlob&&HLS.length&&(v.readyState<2||(v.error&&v.error.code))){"
-@"    try{v.__deadsFixed=1;v.removeAttribute('src');while(v.firstChild)v.removeChild(v.firstChild);"
-@"        v.src=HLS[HLS.length-1];v.load();if(v.autoplay||!v.paused||document.__deadsUnlocked)safePlay(v,v.muted);}catch(e){}return;}"
-@"  if(stuck&&HLS.length&&!isBlob&&!v.__deadsFixed){"
-@"    try{v.__deadsFixed=1;v.src=HLS[HLS.length-1];v.load();safePlay(v,v.muted);}catch(e){}}"
-@"}"
-@"function scan(){try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++)fixOne(vs[i]);}catch(e){}}"
-@"function unlock(){document.__deadsUnlocked=1;try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];inline(v);if(v.paused)safePlay(v,true);}}catch(e){}}"
-@"['touchstart','touchend','click'].forEach(function(t){document.addEventListener(t,unlock,{capture:true,passive:true,once:true});});"
-@"document.addEventListener('error',function(ev){var v=ev.target;if(v&&v.tagName==='VIDEO'){setTimeout(function(){try{v.load();}catch(e){}},800);}},true);"
-@"document.addEventListener('loadedmetadata',function(ev){var v=ev.target;if(v&&v.tagName==='VIDEO')inline(v);},true);"
-@"try{new MutationObserver(function(){scan();}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
-@"setInterval(scan,1200);"
-@"setTimeout(scan,300);"
-@"try{window.__deadsMediaScan=scan;}catch(e){}"
-@"try{window.__deadsMediaReport=function(){return 'hls='+HLS.length+' mse='+(typeof window.MediaSource)+' unlocked='+(document.__deadsUnlocked?1:0)+' hlsLast='+(HLS[HLS.length-1]||'').slice(0,120);};}catch(e){}"
-@"})();";
-
 static NSString *ReadBundleText(NSString *name) {
     NSString *p = [[NSBundle mainBundle] pathForResource:name ofType:@"txt"];
     if (!p) { return nil; }
@@ -239,11 +201,17 @@ static NSString *JSStringLiteral(NSString *s) {
     cfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;
     cfg.suppressesIncrementalRendering = NO;
 
-    // 全帧媒体修复（iframe 播放器也要）
-    WKUserScript *media = [[WKUserScript alloc] initWithSource:kMediaJS
-                                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                               forMainFrameOnly:NO];
-    [cfg.userContentController addUserScript:media];
+    // 全帧媒体修复（iframe 播放器也要）—— 独立资源 media.js，避免超长内联字符串
+    NSString *mediaPath = [[NSBundle mainBundle] pathForResource:@"media" ofType:@"js"];
+    if (mediaPath) {
+        NSString *mediaJS = [NSString stringWithContentsOfFile:mediaPath encoding:NSUTF8StringEncoding error:NULL];
+        if (mediaJS.length) {
+            WKUserScript *media = [[WKUserScript alloc] initWithSource:mediaJS
+                                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                       forMainFrameOnly:NO];
+            [cfg.userContentController addUserScript:media];
+        }
+    }
 
     NSString *jsPath = [[NSBundle mainBundle] pathForResource:@"inject" ofType:@"js"];
     if (jsPath) {
