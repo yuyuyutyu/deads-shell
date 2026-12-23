@@ -1,24 +1,26 @@
 /* ============================================================
-   DeAds shell v4 (generic) — 任意站点通用注入
-   顶部安全区由原生层让位（WKWebView 退到状态栏下方），所以网页里
-   env(safe-area-inset-top) 恒为 0，右上角按钮不可能压到电量。
-   本脚本负责：
-     1. navigator.standalone 伪装
-     2. 跨域跳转拦截（window.open / a.click / a[href] / location）
-     3. 回旋镖：跑偏立刻弹回主站（主站来自 window.__deadsTarget 或 location.origin）
-     4. 状态栏配色上报（原生据此给顶部色块上色、切状态栏黑白字）
+   DeAds shell v5 (generic) — 任意站点通用注入
+   针对 iOS 17/18 的三大顽症：
+     A. 点视频卡片不跳 / 点了没反应（站点广告劫持吃掉 click、Next 路由被挡）
+     B. 视频不播放（站点走 MSE(hls.js)，WKWebView 没有可用 MediaSource）
+     C. 搜索点了半天才跳（广告劫持 + 主线程被注入脚本自身拖慢）
+   做法：
+     1. 白名单与原生完全一致（主域 + 子域），不再误拦子域
+     2. 点站内链接 700ms 内没导航 → 自己跳（劫持兜底）；表单回车同理
+     3. 视频：playsinline / 手势解锁 / 卡住时用抓到的 m3u8 原生播放
+     4. 状态栏配色上报改为 rAF + 阈值节流，不再每条 class 变更都 getComputedStyle
      5. 三连点诊断面板
    ============================================================ */
 (function () {
   'use strict';
   if (window.__deadsInstalled) { return; }
-  window.__deadsInstalled = 1;
+  window.__deadsInstalled = 'v5';
 
-  var __ring = [];
+  var ring = [];
   function post(s) { try { window.webkit.messageHandlers.deadsLog.postMessage(s); } catch (e) {} }
   function log() {
     var s = [].slice.call(arguments).join(' ');
-    try { __ring.push(s); if (__ring.length > 40) { __ring.shift(); } } catch (e) {}
+    try { ring.push(s); if (ring.length > 60) { ring.shift(); } } catch (e) {}
     post(s);
   }
 
@@ -29,42 +31,192 @@
     if (window.__deadsTarget) { return window.__deadsTarget; }
     return location.origin + '/';
   }
-  function allowedHosts() {
-    var t = cfg().targets || [homeURL()], out = [];
-    for (var i = 0; i < t.length; i++) { try { out.push(new URL(t[i]).host); } catch (e) {} }
-    return out;
+  function homeHost() {
+    try { return new URL(homeURL()).host; } catch (e) { return location.host; }
   }
+  // 主域 + 子域都算自己人（原生 isAllowedHost 就是这个口径）
   function sameHost(u) {
     try {
       var h = new URL(String(u), location.href).host;
-      var list = allowedHosts();
-      for (var i = 0; i < list.length; i++) { if (h === list[i]) { return true; } }
-      return false;
+      var base = homeHost();
+      if (!h || !base) { return true; }
+      return h === base || h.slice(-(base.length + 1)) === '.' + base;
     } catch (e) { return true; }
   }
+  function abs(u) { try { return new URL(String(u), location.href).href; } catch (e) { return ''; } }
+  function isHttp(u) { return /^https?:/i.test(String(u || '')); }
 
-  /* --- 1. standalone 伪装 --- */
+  /* ---------- 1. 视频增强 ---------- */
+  var HLS = [];
+  function addHLS(u) {
+    try {
+      u = String(u);
+      if (/\.m3u8(\?|$)/i.test(u) && HLS.indexOf(u) < 0) {
+        HLS.push(u);
+        if (HLS.length > 12) { HLS.shift(); }
+        window.__deadsHLS = HLS;
+        log('hls ' + u.slice(0, 120));
+      }
+    } catch (e) {}
+  }
   try {
-    Object.defineProperty(window.navigator, 'standalone', { get: function () { return true; }, configurable: true });
+    var of = window.fetch;
+    if (of) { window.fetch = function (i) { addHLS((i && i.url) || i); return of.apply(this, arguments); }; }
   } catch (e) {}
-
-  /* --- 2. 回旋镖 --- */
   try {
-    var cur = location.host;
-    if (cur && !sameHost(location.href)) {
-      log('boomerang from ' + cur);
-      location.replace(homeURL());
+    var xo = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (m, u) { addHLS(u); return xo.apply(this, arguments); };
+  } catch (e) {}
+  try {
+    if (window.PerformanceObserver) {
+      new PerformanceObserver(function (l) {
+        try { l.getEntries().forEach(function (e) { addHLS(e.name); }); } catch (e) {}
+      }).observe({ entryTypes: ['resource'] });
     }
   } catch (e) {}
 
-  /* --- 3. 跨域跳转拦截 --- */
+  // 只在带 ManagedMediaSource 的 iOS WebKit 上把 MSE 能力探测打成不支持
+  // （iOS 17.1+ hls.js 会选 ManagedMediaSource，但 WKWebView 里放不出来 → 回退原生 HLS）
+  var __iosMSE = !!window.ManagedMediaSource;
+  if (__iosMSE) {
+    try { if (window.MediaSource && MediaSource.isTypeSupported) { MediaSource.isTypeSupported = function () { return false; }; } } catch (e) {}
+    try { if (window.ManagedMediaSource && ManagedMediaSource.isTypeSupported) { ManagedMediaSource.isTypeSupported = function () { return false; }; } } catch (e) {}
+  }
+
+  function inline(v) {
+    try {
+      if (!v.hasAttribute('playsinline')) { v.setAttribute('playsinline', ''); }
+      v.setAttribute('webkit-playsinline', '');
+      v.setAttribute('x5-playsinline', '');
+    } catch (e) {}
+  }
+  function safePlay(v, muted) {
+    try {
+      var p = v.play();
+      if (p && p.catch) {
+        p.catch(function () {
+          try {
+            if (!v.muted) {
+              v.muted = true;
+              var p2 = v.play();
+              if (p2 && p2.catch) { p2.catch(function () {}); }
+            }
+          } catch (e) {}
+        });
+      }
+    } catch (e) {}
+  }
+  function fixVideo(v) {
+    inline(v);
+    if (v.__deadsFixed) { return; }
+    var src = v.currentSrc || v.getAttribute('src') || '';
+    var isBlob = /^blob:/i.test(src);
+    var bad = v.error && v.error.code;
+    var stuck = v.readyState < 2;
+    if (HLS.length && (isBlob || bad || stuck) && (isBlob || bad || (stuck && v.currentSrc))) {
+      if (isBlob || bad) {
+        try {
+          v.__deadsFixed = 1;
+          while (v.firstChild) { v.removeChild(v.firstChild); }
+          v.removeAttribute('src');
+          v.src = HLS[HLS.length - 1];
+          v.load();
+          v.muted = true;
+          safePlay(v, true);
+          log('blob->hls ' + v.src.slice(0, 100));
+        } catch (e) {}
+      }
+    }
+  }
+  function scanVideos() {
+    try {
+      var vs = document.querySelectorAll('video');
+      for (var i = 0; i < vs.length; i++) { fixVideo(vs[i]); }
+    } catch (e) {}
+  }
+  function unlockMedia() {
+    document.__deadsUnlocked = 1;
+    log('media unlocked');
+    try {
+      var vs = document.querySelectorAll('video');
+      for (var i = 0; i < vs.length; i++) {
+        inline(vs[i]);
+        if (vs[i].paused) { safePlay(vs[i], true); }
+      }
+    } catch (e) {}
+  }
+  ['touchstart', 'touchend', 'click', 'keydown'].forEach(function (t) {
+    try { document.addEventListener(t, unlockMedia, { capture: true, passive: true, once: true }); } catch (e) {
+      try { document.addEventListener(t, unlockMedia, true); } catch (e2) {}
+    }
+  });
+  try {
+    document.addEventListener('loadedmetadata', function (ev) {
+      if (ev.target && ev.target.tagName === 'VIDEO') { inline(ev.target); }
+    }, true);
+    document.addEventListener('error', function (ev) {
+      var v = ev.target;
+      if (v && v.tagName === 'VIDEO') {
+        v.__deadsFixed = 0;
+        setTimeout(function () { try { addHLS(v.currentSrc || v.src); v.load(); } catch (e) {} }, 900);
+      }
+    }, true);
+  } catch (e) {}
+
+  /* ---------- 2. 点击/表单劫持兜底 ---------- */
+  function navigate(u) {
+    try {
+      if (!u || !isHttp(u)) { return; }
+      log('FORCE nav ' + u.slice(0, 120));
+      location.href = u;
+    } catch (e) {}
+  }
+
+  try {
+    document.addEventListener('click', function (ev) {
+      var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+      if (!a) { return; }
+      var raw = a.getAttribute('href') || '';
+      if (!raw || raw.charAt(0) === '#' || /^javascript:/i.test(raw)) { return; }
+      var u = abs(raw);
+      if (!isHttp(u) || !sameHost(u)) { return; }   // 站外交给原生（会丢系统浏览器）
+      var before = location.href;
+      setTimeout(function () {
+        if (location.href === before) {
+          // 站点自己的 click 处理器把导航吞了（广告劫持 / 路由异常）—— 自己跳
+          navigate(u);
+        }
+      }, 700);
+    }, true);
+  } catch (e) {}
+
+  try {
+    document.addEventListener('submit', function (ev) {
+      var f = ev.target;
+      if (!f || f.tagName !== 'FORM') { return; }
+      var action = abs(f.getAttribute('action') || location.href);
+      var params = [];
+      try {
+        var fd = new FormData(f);
+        fd.forEach(function (v, k) { if (typeof v === 'string' && v) { params.push(encodeURIComponent(k) + '=' + encodeURIComponent(v)); } });
+      } catch (e) {}
+      var target = action + (params.length ? (action.indexOf('?') < 0 ? '?' : '&') + params.join('&') : '');
+      var before = location.href;
+      setTimeout(function () {
+        if (location.href === before) { navigate(target); }
+      }, 900);
+    }, true);
+  } catch (e) {}
+
+  // 站内 target=_blank / window.open：留在本 webView，不要弹空窗
   try {
     var rawOpen = window.open;
     window.open = function (u) {
       try {
-        if (u && String(u) !== 'about:blank' && /^https?:/i.test(String(u)) && !sameHost(u)) {
-          log('BLOCK window.open ' + String(u).slice(0, 110));
-          return null;
+        var s = String(u || '');
+        if (s && s !== 'about:blank' && isHttp(s) && sameHost(s)) {
+          navigate(abs(s));
+          return window;
         }
       } catch (e) {}
       return rawOpen.apply(window, arguments);
@@ -75,41 +227,17 @@
     var rawAClick = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function () {
       try {
-        if (this.href && /^https?:/i.test(this.href) && !sameHost(this.href)) {
-          log('BLOCK a.click ' + this.href.slice(0, 110));
-          return;
+        if (this.href && isHttp(this.href) && sameHost(this.href)) {
+          var before = location.href;
+          var u = this.href;
+          setTimeout(function () { if (location.href === before) { navigate(u); } }, 700);
         }
       } catch (e) {}
       return rawAClick.apply(this, arguments);
     };
   } catch (e) {}
 
-  try {
-    document.addEventListener('click', function (ev) {
-      var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-      if (!a) { return; }
-      var href = a.getAttribute('href') || '';
-      if (!href || href.charAt(0) === '#' || a.target === '_self') { return; }
-      try {
-        var abs = new URL(href, location.href);
-        if (abs.protocol.indexOf('http') !== 0) { return; }
-        if (!sameHost(abs.href)) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          log('BLOCK link ' + abs.href.slice(0, 110));
-        }
-      } catch (e) {}
-    }, true);
-  } catch (e) {}
-
-  try {
-    var lp = Object.getPrototypeOf(window.location);
-    var ra = lp.assign, rr = lp.replace;
-    lp.assign = function (u) { if (!sameHost(u)) { log('BLOCK location.assign'); return; } return ra.call(this, u); };
-    lp.replace = function (u) { if (!sameHost(u)) { log('BLOCK location.replace'); return; } return rr.call(this, u); };
-  } catch (e) {}
-
-  /* --- 4. 状态栏配色上报 --- */
+  /* ---------- 3. 状态栏配色（节流，绝不拖主线程） ---------- */
   function parseColor(str) {
     var m = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s\/]+([\d.]+%?))?\s*\)/i.exec(str || '');
     if (!m) { return null; }
@@ -122,7 +250,12 @@
   }
   function h2(n) { n = Math.max(0, Math.min(255, Math.round(n))); var s = n.toString(16); return s.length < 2 ? '0' + s : s; }
 
-  window.__deadsReportBar = function () {
+  var barTimer = 0, lastBar = 0;
+  function reportBarNow() {
+    barTimer = 0;
+    var now = Date.now();
+    if (now - lastBar < 250) { return; }
+    lastBar = now;
     try {
       var body = document.body;
       if (!body) { return; }
@@ -143,18 +276,22 @@
       var lum = (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
       var hex = '#' + h2(c.r) + h2(c.g) + h2(c.b);
       var mode = lum < 0.55 ? 'dark' : 'light';
-      if (hex === window.__deadsBarHex) { return; }
+      if (hex === window.__deadsBarHex && mode === window.__deadsBarMode) { return; }
       window.__deadsBarHex = hex;
+      window.__deadsBarMode = mode;
       post('BAR ' + hex + ' ' + mode);
-      log('bar ' + hex + ' ' + mode + ' lum=' + lum.toFixed(2));
     } catch (e) {}
+  }
+  window.__deadsReportBar = function () {
+    if (barTimer) { return; }
+    barTimer = setTimeout(function () { try { requestAnimationFrame(reportBarNow); } catch (e) { reportBarNow(); } }, 120);
   };
 
   function bootBar() {
     window.__deadsReportBar();
-    setTimeout(window.__deadsReportBar, 260);
-    setTimeout(window.__deadsReportBar, 1200);
-    setTimeout(window.__deadsReportBar, 3200);
+    setTimeout(window.__deadsReportBar, 400);
+    setTimeout(window.__deadsReportBar, 1500);
+    setTimeout(window.__deadsReportBar, 3500);
     try {
       var mo = new MutationObserver(function () { window.__deadsReportBar(); });
       mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
@@ -162,18 +299,26 @@
     } catch (e) {}
   }
 
+  /* ---------- 4. SPA 路由钩子 ---------- */
   try {
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', bootBar);
-    } else {
-      bootBar();
-    }
-    window.addEventListener('load', bootBar);
-    window.addEventListener('pageshow', function () { setTimeout(window.__deadsReportBar, 120); });
-    window.addEventListener('orientationchange', function () { setTimeout(window.__deadsReportBar, 420); });
-  } catch (e) { log('bar boot error ' + e); }
+    ['pushState', 'replaceState'].forEach(function (k) {
+      var orig = history[k];
+      if (!orig) { return; }
+      history[k] = function () {
+        var r = orig.apply(this, arguments);
+        setTimeout(function () {
+          window.__deadsReportBar();
+          scanVideos();
+        }, 200);
+        return r;
+      };
+    });
+    window.addEventListener('popstate', function () {
+      setTimeout(function () { window.__deadsReportBar(); scanVideos(); }, 200);
+    });
+  } catch (e) {}
 
-  /* --- 5. 三连点诊断 --- */
+  /* ---------- 5. 三连点诊断 ---------- */
   window.__deadsReport = function () {
     var out = ['viewport ' + innerWidth + 'x' + innerHeight + '  dpr=' + (window.devicePixelRatio || 1)];
     try {
@@ -182,29 +327,41 @@
       (document.body || document.documentElement).appendChild(probe);
       var envTop = Math.round(probe.getBoundingClientRect().height);
       probe.parentNode.removeChild(probe);
-      out.push('url=' + location.href.slice(0, 150));
-      out.push('env(safe-area-inset-top)=' + envTop + '  (原生已让位，这里应该是 0)');
-      out.push('bar=' + (window.__deadsBarHex || '?') + '  target=' + homeURL());
-      var hdr = document.querySelector('header.header') || document.querySelector('header');
-      if (hdr) {
-        var r = hdr.getBoundingClientRect();
-        var cs = getComputedStyle(hdr);
-        out.push('header rect=top:' + r.top.toFixed(1) + ' h:' + r.height.toFixed(1) + ' pos=' + cs.position + ' padTop=' + cs.paddingTop);
-        var sbtn = document.querySelector('.main-search-btn, [class*=search]');
-        if (sbtn) {
-          var sr = sbtn.getBoundingClientRect();
-          out.push('search-btn rect=top:' + sr.top.toFixed(1) + ' right-in:' + (innerWidth - sr.right).toFixed(1) + ' size:' + sr.width.toFixed(0) + 'x' + sr.height.toFixed(0));
-        }
-      } else {
-        out.push('header NOT FOUND');
+      var vs = document.querySelectorAll('video');
+      var vinfo = [];
+      for (var i = 0; i < vs.length && i < 3; i++) {
+        var v = vs[i];
+        vinfo.push('v' + i + ' rs=' + v.readyState + ' ns=' + v.networkState + ' paused=' + v.paused +
+                   ' muted=' + v.muted + ' src=' + String(v.currentSrc || v.src || '').slice(0, 60));
       }
-      out.push('ua=' + (navigator.userAgent || '').slice(0, 56));
+      out.push('url=' + location.href.slice(0, 140));
+      out.push('env(top)=' + envTop + ' bar=' + (window.__deadsBarHex || '?'));
+      out.push('mse=' + (typeof MediaSource) + ' mst=' + (function () { try { return MediaSource.isTypeSupported('video/mp4; codecs="avc1.4d401f"'); } catch (e) { return 'err'; } })());
+      out.push('hls=' + HLS.length + ' last=' + (HLS[HLS.length - 1] || '').slice(0, 90));
+      out.push('unlocked=' + (document.__deadsUnlocked ? 1 : 0) + ' vids=' + vs.length);
+      out.push(vinfo.join(' || ') || 'no video');
+      out.push('ua=' + (navigator.userAgent || '').slice(0, 60));
       out.push('title=' + (document.title || '').slice(0, 40));
-      out.push('logs=' + __ring.slice(-10).join(' / '));
+      out.push('logs=' + ring.slice(-8).join(' / '));
     } catch (e) { out.push('diag error: ' + e); }
     return out.join('\n');
   };
+  window.__deadsMediaReport = function () {
+    return 'mse=' + (typeof MediaSource) + ' hls=' + (HLS[HLS.length - 1] || 'none');
+  };
+  window.__deadsMediaScan = scanVideos;
+
+  try {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', bootBar);
+    } else {
+      bootBar();
+    }
+    window.addEventListener('load', function () { bootBar(); scanVideos(); });
+    window.addEventListener('pageshow', function () { window.__deadsReportBar(); scanVideos(); });
+    window.addEventListener('orientationchange', function () { setTimeout(window.__deadsReportBar, 420); });
+  } catch (e) { log('boot error ' + e); }
 
   try { window.__deadsReportBar(); } catch (e) {}
-  log('deads injected (generic v4)');
+  log('deads injected (v5)');
 })();

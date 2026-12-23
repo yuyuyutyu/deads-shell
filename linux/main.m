@@ -1,15 +1,68 @@
-// DeAds shell v4 (generic) — Objective-C, cross-compiled without Xcode
+// DeAds shell v5 (generic) — Objective-C, cross-compiled without Xcode
 //
-// v4 相对 v3 的唯一变化：目标地址不再写死在二进制里。
-//   Payload/DeAds.app/target.txt  第一行 = 主站地址（构建期由 Web2IPA.py 写入）
-//   Payload/DeAds.app/config.txt  可选，第一行 = 远端地址表 URL；没有就跳过拉配置
-// 这样同一个 arm64 壳可以包任意站点，本地只要换资源就能出 IPA，不用重编译。
+// v5 相对 v4 的改动（针对 iOS 17/18 上「点卡片不跳、视频不播、搜索卡住」）：
+//   1. webView.customUserAgent —— 之前只在首个 request 上设 UA，后续 XHR/子框架仍用
+//      WKWebView 默认 UA（不含 Safari），站点 JS 会判定「App 内嵌 webview」并降级播放器。
+//   2. 子框架导航不再走 host 白名单 —— iframe / 播放器 / 反爬验证 iframe 全放行；
+//      只有主框架才拦跨域，且跨域改为丢给系统浏览器（不再静默 cancel 造成「点了没反应」）。
+//   3. 主框架全帧注入 media 修复脚本（禁 MSE 让站点回退原生 HLS、playsinline、
+//      手势解锁、blob→m3u8 看门狗、play() 被拒自动静音重试）。
+//   4. AVAudioSession = playback，锁屏/切后台不断音。
+//   5. webViewWebContentProcessDidTerminate 自愈重载（视频吃内存被系统杀进程时不再白屏卡死）。
+//   6. 增加 decidePolicyForNavigationAction:preferences: 版本，保证内容 JS 始终允许。
+//
+// 目标地址仍然不写死在二进制里：
+//   Payload/DeAds.app/target.txt  第一行 = 主站地址
+//   Payload/DeAds.app/config.txt  可选，第一行 = 远端地址表 URL
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
 
 static NSString *const kFallbackTarget = @"https://example.com/";
 static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+
+// 全帧媒体修复：iframe 里的播放器同样生效
+static NSString *const kMediaJS =
+@"(function(){"
+@"if(window.__deadsMediaV5)return;window.__deadsMediaV5=1;"
+@"var HLS=[],FIXED=[];"
+@"function addHLS(u){try{u=String(u);if(/\\.m3u8(\\?|$)/i.test(u)&&HLS.indexOf(u)<0){HLS.push(u);if(HLS.length>12)HLS.shift();}}catch(e){}}"
+@"try{var of=window.fetch;if(of){window.fetch=function(i){try{addHLS(typeof i==='string'?i:(i&&i.url)||'');}catch(e){}return of.apply(this,arguments);};}}catch(e){}"
+@"try{var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{addHLS(u);}catch(e){}return oo.apply(this,arguments);};}catch(e){}"
+@"try{var OP=window.PerformanceObserver;if(OP){new OP(function(l){try{l.getEntries().forEach(function(e){addHLS(e.name);});}catch(e){}}).observe({entryTypes:['resource']});}}catch(e){}"
+// 把 MSE 能力探测打成不支持：hls.js / dash.js 判定 isSupported()==false 才会回退到
+// Safari 原生 HLS（<video src="xxx.m3u8">）。直接删 MediaSource 会让部分播放器抛异常卡死，
+// 所以只改 isTypeSupported，保留对象本身。
+@"var __IOSMSE=!!window.ManagedMediaSource;"
+@"if(__IOSMSE){try{if(window.MediaSource&&MediaSource.isTypeSupported){MediaSource.isTypeSupported=function(){return false;};}}catch(e){}"
+@"try{if(window.ManagedMediaSource&&ManagedMediaSource.isTypeSupported){ManagedMediaSource.isTypeSupported=function(){return false;};}}catch(e){}}"
+@"try{if(window.WebKitMediaSource&&WebKitMediaSource.isTypeSupported){WebKitMediaSource.isTypeSupported=function(){return false;};}}catch(e){}"
+@"function inline(v){try{if(!v.hasAttribute('playsinline'))v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','');v.webkitEnterFullscreen=v.webkitEnterFullscreen||function(){};}catch(e){}}"
+@"function safePlay(v,muted){try{var p=v.play();if(p&&p.catch){p.catch(function(err){try{if(!v.muted){v.muted=true;var p2=v.play();if(p2&&p2.catch)p2.catch(function(){});}}catch(e){}});}}catch(e){}}"
+@"function fixOne(v){"
+@"  inline(v);"
+@"  if(v.__deadsFixed)return;"
+@"  var src=v.currentSrc||v.getAttribute('src')||'';"
+@"  var stuck=(v.readyState<2)&&(v.networkState===2||v.networkState===1);"
+@"  var isBlob=/^blob:/i.test(src);"
+@"  if(isBlob&&HLS.length&&(v.readyState<2||(v.error&&v.error.code))){"
+@"    try{v.__deadsFixed=1;v.removeAttribute('src');while(v.firstChild)v.removeChild(v.firstChild);"
+@"        v.src=HLS[HLS.length-1];v.load();if(v.autoplay||!v.paused||document.__deadsUnlocked)safePlay(v,v.muted);}catch(e){}return;}"
+@"  if(stuck&&HLS.length&&!isBlob&&!v.__deadsFixed){"
+@"    try{v.__deadsFixed=1;v.src=HLS[HLS.length-1];v.load();safePlay(v,v.muted);}catch(e){}}"
+@"}"
+@"function scan(){try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++)fixOne(vs[i]);}catch(e){}}"
+@"function unlock(){document.__deadsUnlocked=1;try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];inline(v);if(v.paused)safePlay(v,true);}}catch(e){}}"
+@"['touchstart','touchend','click'].forEach(function(t){document.addEventListener(t,unlock,{capture:true,passive:true,once:true});});"
+@"document.addEventListener('error',function(ev){var v=ev.target;if(v&&v.tagName==='VIDEO'){setTimeout(function(){try{v.load();}catch(e){}},800);}},true);"
+@"document.addEventListener('loadedmetadata',function(ev){var v=ev.target;if(v&&v.tagName==='VIDEO')inline(v);},true);"
+@"try{new MutationObserver(function(){scan();}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
+@"setInterval(scan,1200);"
+@"setTimeout(scan,300);"
+@"try{window.__deadsMediaScan=scan;}catch(e){}"
+@"try{window.__deadsMediaReport=function(){return 'hls='+HLS.length+' mse='+(typeof window.MediaSource)+' unlocked='+(document.__deadsUnlocked?1:0)+' hlsLast='+(HLS[HLS.length-1]||'').slice(0,120);};}catch(e){}"
+@"})();";
 
 static NSString *ReadBundleText(NSString *name) {
     NSString *p = [[NSBundle mainBundle] pathForResource:name ofType:@"txt"];
@@ -44,6 +97,7 @@ static NSString *JSStringLiteral(NSString *s) {
 @property (nonatomic) NSInteger targetIndex;
 @property (nonatomic) BOOL autoRetried;
 @property (nonatomic) BOOL darkBar;
+@property (nonatomic) BOOL webCrashed;
 @property (nonatomic, copy) NSString *configPrefix;
 @end
 
@@ -69,6 +123,8 @@ static NSString *JSStringLiteral(NSString *s) {
     self.topBar.backgroundColor = [UIColor whiteColor];
     [self.view addSubview:self.topBar];
 
+    [self setupAudioSession];
+
     NSString *t = ReadBundleText(@"target");
     if (t.length == 0) { t = kFallbackTarget; }
     self.defaultTarget = t;
@@ -82,6 +138,18 @@ static NSString *JSStringLiteral(NSString *s) {
     } else {
         [self setupWebView];
     }
+}
+
+#pragma mark - 音频会话（媒体播放不被静音/中断）
+
+- (void)setupAudioSession {
+    NSError *err = nil;
+    AVAudioSession *s = [AVAudioSession sharedInstance];
+    [s setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback
+           options:AVAudioSessionCategoryOptionAllowAirPlay | AVAudioSessionCategoryOptionAllowBluetooth
+             error:&err];
+    if (err) { NSLog(@"[deads] audio session: %@", err); }
+    [s setActive:YES error:NULL];
 }
 
 #pragma mark - 安全区
@@ -168,8 +236,17 @@ static NSString *JSStringLiteral(NSString *s) {
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     cfg.allowsInlineMediaPlayback = YES;
     if (@available(iOS 10.0, *)) { cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone; }
+    cfg.allowsAirPlayForMediaPlayback = YES;
+    cfg.allowsPictureInPictureMediaPlayback = YES;
     cfg.defaultWebpagePreferences.allowsContentJavaScript = YES;
     cfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+    cfg.suppressesIncrementalRendering = NO;
+
+    // 全帧媒体修复（iframe 播放器也要）
+    WKUserScript *media = [[WKUserScript alloc] initWithSource:kMediaJS
+                                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                               forMainFrameOnly:NO];
+    [cfg.userContentController addUserScript:media];
 
     NSString *jsPath = [[NSBundle mainBundle] pathForResource:@"inject" ofType:@"js"];
     if (jsPath) {
@@ -187,10 +264,14 @@ static NSString *JSStringLiteral(NSString *s) {
     self.web = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:cfg];
     self.web.navigationDelegate = self;
     self.web.UIDelegate = self;
+    // 关键：UA 必须在 webView 上设，子资源与 XHR 才会带上 Safari 特征
+    self.web.customUserAgent = kUA;
     self.web.opaque = NO;
     self.web.backgroundColor = [UIColor whiteColor];
     self.web.scrollView.backgroundColor = [UIColor whiteColor];
     self.web.allowsBackForwardNavigationGestures = YES;
+    self.web.allowsLinkPreview = NO;
+    self.web.scrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     if (@available(iOS 11.0, *)) {
         self.web.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     }
@@ -278,13 +359,14 @@ static NSString *JSStringLiteral(NSString *s) {
 - (void)onTripleTap:(UITapGestureRecognizer *)g {
     if (self.debugView) { [self.debugView removeFromSuperview]; self.debugView = nil; return; }
     __weak typeof(self) weakSelf = self;
-    [self.web evaluateJavaScript:@"window.__deadsReport ? window.__deadsReport() : 'no report fn'"
+    [self.web evaluateJavaScript:@"[window.__deadsReport ? window.__deadsReport() : 'no report fn', window.__deadsMediaReport ? window.__deadsMediaReport() : 'no media fn'].join('\\n')"
                completionHandler:^(id result, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             UIEdgeInsets sa = UIEdgeInsetsMake(0, 0, 0, 0);
             if (@available(iOS 11.0, *)) { sa = weakSelf.view.safeAreaInsets; }
-            NSString *head = [NSString stringWithFormat:@"native safeArea top=%.1f bottom=%.1f  webFrame=%@\n",
-                              sa.top, sa.bottom, NSStringFromCGRect(weakSelf.web.frame)];
+            NSString *head = [NSString stringWithFormat:@"native safeArea top=%.1f bottom=%.1f  webFrame=%@  ua=%@\n",
+                              sa.top, sa.bottom, NSStringFromCGRect(weakSelf.web.frame),
+                              [weakSelf.web.customUserAgent substringToIndex:MIN(48u, weakSelf.web.customUserAgent.length)]];
             UITextView *tv = [[UITextView alloc] initWithFrame:UIEdgeInsetsInsetRect(weakSelf.view.bounds, UIEdgeInsetsMake(sa.top + 8, 12, 40, 12))];
             tv.backgroundColor = [UIColor colorWithWhite:0 alpha:0.92];
             tv.textColor = [UIColor greenColor];
@@ -310,6 +392,7 @@ static NSString *JSStringLiteral(NSString *s) {
     NSLog(@"[deads] load #%ld %@", (long)self.targetIndex, u);
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     [req setValue:kUA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"zh-CN,zh;q=0.9,en;q=0.8" forHTTPHeaderField:@"Accept-Language"];
     req.timeoutInterval = 60;
     [self.web loadRequest:req];
 }
@@ -328,22 +411,57 @@ static NSString *JSStringLiteral(NSString *s) {
 
 #pragma mark - WKNavigationDelegate
 
+- (BOOL)shouldAllowRequest:(NSURLRequest *)request frame:(WKFrameInfo *)frame {
+    NSURL *url = request.URL;
+    if (!url) { return YES; }
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    if (scheme.length && ![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) {
+        // blob: / data: / about: / file: 一律放行
+        return YES;
+    }
+    // 子框架（iframe/播放器/验证框）不拦，只拦主框架
+    if (frame && !frame.isMainFrame) { return YES; }
+    NSString *host = url.host.lowercaseString ?: @"";
+    if (host.length == 0) { return YES; }
+    return [self isAllowedHost:host];
+}
+
+- (void)openExternally:(NSURL *)url {
+    if (!url) { return; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    });
+}
+
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSURL *url = navigationAction.request.URL;
-    NSString *host = url.host.lowercaseString ?: @"";
-    if (host.length > 0 && !(url.scheme.length == 0)) {
-        if (![self isAllowedHost:host]) {
-            NSLog(@"[deads] BLOCK navigation -> %@", url.absoluteString);
-            decisionHandler(WKNavigationActionPolicyCancel);
-            return;
-        }
+    BOOL allowed = [self shouldAllowRequest:navigationAction.request frame:navigationAction.targetFrame];
+    if (allowed) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
     }
-    decisionHandler(WKNavigationActionPolicyAllow);
+    NSLog(@"[deads] BLOCK navigation -> %@", url.absoluteString);
+    decisionHandler(WKNavigationActionPolicyCancel);
+    [self openExternally:url];
+}
+
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction preferences:(WKWebpagePreferences *)preferences decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))decisionHandler {
+    preferences.allowsContentJavaScript = YES;
+    BOOL allowed = [self shouldAllowRequest:navigationAction.request frame:navigationAction.targetFrame];
+    if (allowed) {
+        decisionHandler(WKNavigationActionPolicyAllow, preferences);
+        return;
+    }
+    NSLog(@"[deads] BLOCK navigation(pref) -> %@", navigationAction.request.URL.absoluteString);
+    decisionHandler(WKNavigationActionPolicyCancel, preferences);
+    [self openExternally:navigationAction.request.URL];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     NSLog(@"[deads] loaded: %@", webView.URL.absoluteString);
-    [webView evaluateJavaScript:@"window.__deadsReportBar && window.__deadsReportBar();" completionHandler:nil];
+    self.webCrashed = NO;
+    [webView evaluateJavaScript:@"window.__deadsReportBar && window.__deadsReportBar(); window.__deadsMediaScan && window.__deadsMediaScan();"
+             completionHandler:nil];
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
@@ -365,6 +483,15 @@ static NSString *JSStringLiteral(NSString *s) {
     [self showError:error.localizedDescription];
 }
 
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    NSLog(@"[deads] web content process terminated -> reload");
+    if (self.webCrashed) { return; }
+    self.webCrashed = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [webView reload];
+    });
+}
+
 #pragma mark - WKUIDelegate
 
 - (WKWebView *)webView:(WKWebView *)webView
@@ -372,10 +499,11 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
            forNavigationAction:(WKNavigationAction *)navigationAction
                 windowFeatures:(WKWindowFeatures *)windowFeatures {
     NSURL *url = navigationAction.request.URL;
-    if (url && [self isAllowedHost:url.host.lowercaseString ?: @""]) {
+    if (url && [self shouldAllowRequest:navigationAction.request frame:nil]) {
         [webView loadRequest:navigationAction.request];
     } else if (url) {
-        NSLog(@"[deads] BLOCK popup -> %@", url.absoluteString);
+        NSLog(@"[deads] popup -> external %@", url.absoluteString);
+        [self openExternally:url];
     }
     return nil;
 }
